@@ -193,6 +193,60 @@ Run the CPLD update with `./flash.sh`, this will automatically detect your CPLD 
 
 If successful "Flashing successful!" will appear, if not it will fail with "Flashing failed" and `nprog_log.txt` will be created with more details.
 
+## A2088 Bridgeboard and other Zorro II cards: the `oldx` firmware (EPM240)
+
+With the experimental firmware, or with the LemaruX `longer_hold` firmware, an A2088 Bridgeboard failed on one setup in
+one of two ways: PC-Mono reports a random `E0000h Optional ROM bad checksum` (sporadic single-byte write errors into
+the card's shared RAM), or the board is not autoconfigured at all (it is missing from SysInfo and `janus.library` cannot
+be opened). `rtl/pistorm_oldx.v` is a firmware for the **EPM240** that works around this. It is based on the old state
+machine (the one before commit `d602910`, "Improve 68k cycle state machine") and, for **writes** with A23..A21 != 0
+(addresses `$200000` and up, i.e. outside Chip RAM), it keeps the address and write data valid for 140 ns after the start
+of S7 and holds the Pi back meanwhile. Chip RAM accesses and reads keep the original timing.
+
+Flash it with:
+
+```
+./nprog_240_oldx.sh
+```
+
+then **cold boot the Amiga** (power cycle, not just a reset). The emulator must not be running while flashing.
+
+Tested on an Amiga 2000 with a Raspberry Pi Zero 2W, an EPM240 and an A2088 (manufacturer 513, product 1, 512 KB at
+`$200000`, `janus.library` 36.83, PC-Mono 2.411): the board is detected at every cold boot, PC-Mono is stable, and the
+SysInfo "Chip Speed" is 0.92 relative to an A600.
+
+Results of the firmwares compared on that setup:
+
+| Firmware | A2088 detected | PC-Mono | SysInfo Chip Speed vs A600 |
+|---|---|---|---|
+| experimental (`d602910` and later, and variants with longer hold, 4-clock /AS gap, late read latch) | no | - | 1.00 |
+| LemaruX `longer_hold` (binary only) | yes | random checksum errors | not measured |
+| LemaruX `long_data` ([PiStorm-Firmware](https://github.com/LemaruX/PiStorm-Firmware), binary only) | yes | stable | 0.73 |
+| `oldx` (this repository) | yes | stable | 0.92 |
+
+Why the experimental state machine does not autoconfigure the A2088 on this setup is not known. If you only need the
+fastest Chip RAM accesses and have no Zorro II card that misbehaves, keep using the experimental firmware.
+
+An unrelated bug was fixed along the way: odd-address 16/32-bit writes were sent byte-swapped by `emulator.c`.
+`platforms/amiga/pistorm-dev/pistorm_dev_amiga/a2088test.c` builds the Amiga tool `A2088Test` used to find it
+(`LIST` lists the boards, `ODD` tests odd-address accesses, `DUMP <mfg> <prod> [file]` is a read-only dump of a board
+with a check of the option ROM checksum). Do not write to a live bridgeboard's RAM with it: the 8088 uses that memory.
+
+### Rebuilding the firmware
+
+The bitstreams are built with Quartus Prime **20.1.1 Lite** (not Pro) for the EPM240T100C5 (MAX II, `EPM570T100C5` for
+the larger part). Copy the Verilog source as `pistorm.v` next to `pistorm.qsf`, select the device in the `.qsf`, then:
+
+```
+quartus_sh --flow compile pistorm
+quartus_cpf -c -q 100KHz -g 3.3 -n p output_files/pistorm.pof out.svf
+```
+
+The design sits at the 200 MHz limit (internal worst slack close to 0 ns): try the fitter seeds 1 to 8 and keep the
+best one (`oldx` uses seed 7), and avoid adding logic in the state machine path. With this toolchain the `.svf` files
+of the current `rtl/` reproduce bit for bit (except for the date comment, and the CRLF line endings of the older
+files); the `.svf` files of older commits do not.
+
 # HDD activity LED patch
 
 A small patch for the PI ZERO 2W that, when used with this schematic, allows you to control the hard drive's activity LED using the Raspberry Pi's ACT LED.
