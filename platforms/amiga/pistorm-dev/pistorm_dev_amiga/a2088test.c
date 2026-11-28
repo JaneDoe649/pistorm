@@ -12,6 +12,11 @@
 //       with other widths. Quit PC-Mono / Janus first: WRITE overwrites the region.
 //       The A2088 is manufacturer 513, product 1 (512 KB at $200000 on the tested machine, the
 //       Janus shared RAM). Use LIST to confirm. Numbers can be decimal or 0x hex.
+//       Do NOT use WRITE while the card is running (after a boot the 8088 and janus.library use
+//       this RAM): it crashes the PC side and the Amiga.
+//   A2088Test DUMP <mfg> <prod> [file]
+//       Read only. Dumps the whole board (optionally to a file), checks the read is stable, and
+//       lists option ROM candidates (55 AA / AA 55) with their checksum. Run it after a failure.
 //
 // Build (68020 code is required to emit odd address accesses):
 //   m68k-amigaos-gcc a2088test.c -m68020 -O2 -o A2088Test -noixemul -Wall
@@ -246,11 +251,81 @@ done:
     return rc;
 }
 
+// Read-only dump of a board, then look for option ROM images (55 AA, length in 512-byte units at
+// byte 2, bytes must sum to 0 modulo 256). Also looks for AA 55 to spot a byte swap.
+static int cmd_dump(int argc, char **argv) {
+    struct ConfigDev *cd;
+    UBYTE *buf = NULL, *buf2 = NULL;
+    ULONG size, i, unstable = 0, found = 0;
+    long mfg, prod;
+    FILE *f;
+    int rc = 0;
+
+    if (argc < 4) {
+        printf("Usage: A2088Test DUMP <mfg> <prod> [file]\n");
+        return 1;
+    }
+    mfg = (long)parse_num(argv[2]);
+    prod = (long)parse_num(argv[3]);
+    cd = FindConfigDev(NULL, mfg, prod);
+    if (!cd) {
+        printf("Board %ld/%ld not found. Use LIST.\n", mfg, prod);
+        return 1;
+    }
+    size = (ULONG)cd->cd_BoardSize;
+    buf = AllocMem(size, MEMF_ANY | MEMF_CLEAR);
+    buf2 = AllocMem(size, MEMF_ANY | MEMF_CLEAR);
+    if (!buf || !buf2) {
+        printf("Out of memory.\n");
+        rc = 1;
+        goto done;
+    }
+    printf("Dumping board %ld/%ld at $%08lX, $%lX bytes (read only).\n", mfg, prod,
+           (unsigned long)cd->cd_BoardAddr, (unsigned long)size);
+    read_region(buf, (volatile UBYTE *)cd->cd_BoardAddr, size, 16);
+    read_region(buf2, (volatile UBYTE *)cd->cd_BoardAddr, size, 16);
+    for (i = 0; i < size; i++) if (buf[i] != buf2[i]) unstable++;
+    printf("Second read differs in %lu byte(s).\n", (unsigned long)unstable);
+
+    if (argc > 4) {
+        f = fopen(argv[4], "wb");
+        if (!f || fwrite(buf, 1, size, f) != size) printf("Could not write %s.\n", argv[4]);
+        else printf("Wrote %s.\n", argv[4]);
+        if (f) fclose(f);
+    }
+
+    for (i = 0; i + 3 < size && found < 32; i++) {
+        ULONG len, j, sum = 0;
+        int swapped;
+
+        if (buf[i] == 0x55 && buf[i + 1] == 0xAA) swapped = 0;
+        else if (buf[i] == 0xAA && buf[i + 1] == 0x55) swapped = 1;
+        else continue;
+        len = (ULONG)(swapped ? buf[i + 3] : buf[i + 2]) * 512UL;
+        if (len == 0 || i + len > size) {
+            printf("  %s signature at $%05lX, length byte gives $%lX: out of range\n",
+                   swapped ? "AA55" : "55AA", (unsigned long)i, (unsigned long)len);
+        } else {
+            for (j = 0; j < len; j++) sum += buf[i + j];
+            printf("  %s signature at $%05lX, length $%lX, sum $%02lX%s\n",
+                   swapped ? "AA55" : "55AA", (unsigned long)i, (unsigned long)len,
+                   (unsigned long)(sum & 0xFF), (sum & 0xFF) ? "  <-- BAD CHECKSUM" : "");
+        }
+        found++;
+    }
+    printf("%lu candidate(s).\n", (unsigned long)found);
+
+done:
+    if (buf) FreeMem(buf, size);
+    if (buf2) FreeMem(buf2, size);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     int rc;
 
     if (argc < 2) {
-        printf("Usage: A2088Test LIST | ODD | RAM <mfg> <prod> [offset size passes] [WRITE]\n");
+        printf("Usage: A2088Test LIST | ODD | RAM <mfg> <prod> [offset size passes] [WRITE] | DUMP <mfg> <prod> [file]\n");
         return 1;
     }
     ExpansionBase = (struct ExpansionBase *)OpenLibrary("expansion.library", 0);
@@ -261,6 +336,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "LIST") == 0 || strcmp(argv[1], "list") == 0) rc = cmd_list();
     else if (strcmp(argv[1], "ODD") == 0 || strcmp(argv[1], "odd") == 0) rc = cmd_odd();
     else if (strcmp(argv[1], "RAM") == 0 || strcmp(argv[1], "ram") == 0) rc = cmd_ram(argc, argv);
+    else if (strcmp(argv[1], "DUMP") == 0 || strcmp(argv[1], "dump") == 0) rc = cmd_dump(argc, argv);
     else {
         printf("Unknown command %s.\n", argv[1]);
         rc = 1;
